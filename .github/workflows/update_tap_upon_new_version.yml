@@ -565,6 +565,9 @@ jobs:
       - name: Checkout tap repo
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          # Latest main, not the commit this run started on, so the cask push
+          # still works after a long wait for approval. The cask is committed
+          # in this checkout, so there is no second clone to sync back.
           ref: main
           persist-credentials: false
 
@@ -687,11 +690,8 @@ jobs:
           SHA256_X64: ${{ steps.sha256.outputs.sha256_x64 || steps.existing_sha.outputs.sha256_x64 }}
         run: |
           set -euo pipefail
-          TAP_REPO="$GITHUB_WORKSPACE"
-          echo "📂 Tap repository: $TAP_REPO"
-
           echo "=== Updating cask with signed version ==="
-          cat > "$TAP_REPO/Casks/sourcegit.rb" << EOF
+          cat > Casks/sourcegit.rb << EOF
           cask "sourcegit" do
             arch arm: "arm64", intel: "x64"
 
@@ -722,10 +722,9 @@ jobs:
           EOF
 
           echo "✅ Updated cask formula:"
-          cat "$TAP_REPO/Casks/sourcegit.rb"
+          cat Casks/sourcegit.rb
 
           # Commit the changes in tap repo
-          cd "$TAP_REPO"
           echo "=== Committing in tap repo ==="
           git add Casks/sourcegit.rb
 
@@ -786,9 +785,8 @@ jobs:
         run: |
           echo "🍺 Updating official Homebrew cask to version $VERSION..."
 
-          # Must be fully qualified: our own tap (added in the previous step) is also
-          # locally named "sourcegit" (ybeapps/homebrew-sourcegit -> ybeapps/sourcegit),
-          # which otherwise shadows the official cask and gets rejected as "untrusted tap".
+          # Fully qualified, so it always means the official cask and never our
+          # own tap's cask of the same name (ybeapps/sourcegit).
           brew bump-cask-pr --version="$VERSION" homebrew/cask/sourcegit || {
             echo "⚠️  Failed to create Homebrew PR. This might be because:"
             echo "   - A PR already exists for this version"
