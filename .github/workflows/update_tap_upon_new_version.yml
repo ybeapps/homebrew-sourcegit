@@ -330,6 +330,8 @@ jobs:
 
             # "missing" only when GitHub answers that there is none; any
             # other failure to ask is "error", never "missing" or "valid".
+            # gh attestation verify exits 1 both for a mismatch and when it
+            # can't run, so "failed" covers both and the log tells which.
             if ! [[ "$TAG_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
               RESULT="error"
             elif ! COUNT=$(gh api "repos/${REPO}/attestations/${DIGEST}" \
@@ -351,8 +353,8 @@ jobs:
 
             case "$RESULT" in
               valid)   LINE+=" ${ARCH} ✅ valid." ;;
-              missing) LINE+=" ${ARCH} ⚠️ missing (none published for this zip; if the release is minutes old, the next run checks again)." ;;
-              failed)  LINE+=" ${ARCH} ❌ failed (a proof exists but doesn't match upstream's release workflow at this tag's commit; don't approve until you know why)." ;;
+              missing) LINE+=" ${ARCH} ⚠️ missing (none published for this zip; if the upstream release is only minutes old, reject this approval and re-run all jobs, or let a later scheduled run check again)." ;;
+              failed)  LINE+=" ${ARCH} ❌ failed (a proof exists, but either it doesn't match upstream's release workflow at this tag's commit or the check couldn't run; see this step's log, and don't approve until you know which)." ;;
               error)   LINE+=" ${ARCH} ⚠️ could not check (see this step's log)." ;;
             esac
             echo "${ARCH}: ${RESULT}"
@@ -367,7 +369,7 @@ jobs:
             echo "$LINE"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "$ALL_VALID" != "true" ] && [ "$REQUIRE_BUILD_PROOF" = "true" ]; then
+          if [ "$ALL_VALID" != "true" ] && [ "${REQUIRE_BUILD_PROOF:-}" = "true" ]; then
             echo "❌ REQUIRE_BUILD_PROOF is true and the proof is not valid for both zips" >&2
             exit 1
           fi
