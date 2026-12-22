@@ -40,32 +40,29 @@ The workflow (`update_tap_upon_new_version.yml`) runs on:
 
 ### Workflow Process
 
-1. **Version Detection**: Fetches latest release from `sourcegit-org/sourcegit` via GitHub API or uses manually specified version
-2. **Version Comparison**: Compares with current version in `sourcegit.rb`, skips if unchanged (unless forced)
-3. **Check for Existing Signed Release**: Looks for `{VERSION}-signed` tag in this repo's releases
-4. **Download & Extract**: Downloads ARM64 zip from upstream (`sourcegit_{VERSION}.osx-arm64.zip`)
-5. **Code Signing**:
-   - Imports Apple Developer ID certificate from secrets
-   - Creates entitlements file with JIT and runtime permissions
-   - Signs frameworks, dylibs, executables, and app bundle with `codesign`
-   - Uses `--options runtime` and `--timestamp` for notarization compatibility
-6. **Create DMG**: Packages signed app into DMG with `hdiutil` and signs the DMG
-7. **Notarize**: Submits to Apple's notary service using `xcrun notarytool`, waits up to 30 minutes, and staples ticket
-8. **Calculate SHA256**: Computes checksum for the cask formula
-9. **Publish Release**: Creates GitHub release with tag `{VERSION}-signed` containing the signed DMG
-10. **Update Cask**: Rewrites `Casks/sourcegit.rb` with new version, SHA256, and URL pointing to the signed release
+The workflow has four jobs. Only `sign` can read the Apple secrets, and it waits for manual approval.
+
+1. **detect** (no secrets): fetches the latest release from `sourcegit-org/sourcegit` (or uses the manual version), rejects any version not matching `^v[0-9][0-9A-Za-z._-]{0,30}$`, compares with `Casks/sourcegit.rb`, checks for an existing `{VERSION}-signed` release, and decides whether signing is needed. No approval is requested when nothing needs signing.
+2. **download** (no secrets, no token): downloads both upstream zips (`sourcegit_{VERSION}.osx-arm64.zip` and `.osx-x64.zip`), rejects zips with entries outside `SourceGit.app/`, `..` paths or symlinks, and records their SHA-256 in the run summary.
+3. **sign** (environment `apple-signing`, required reviewer): verifies the zips match the recorded SHA-256, then signs, packages into DMGs, notarizes and staples. Uses a random per-run keychain password.
+4. **publish** (`contents: write`): verifies the DMGs match the signed SHA-256, creates the `{VERSION}-signed` release, updates `Casks/sourcegit.rb` and opens the official Homebrew cask bump PR.
+
+Only one run executes at a time (`concurrency`), so a run waiting for approval holds back later scheduled runs.
 
 ### Required GitHub Secrets
 
-The workflow requires these secrets:
+Environment `apple-signing` (required reviewer, deployments from `main` only). These must NOT also exist as repository secrets:
 - `APPLE_CERTIFICATE_BASE64` - Base64-encoded .p12 certificate file
 - `APPLE_CERTIFICATE_PASSWORD` - Password for the .p12 file
 - `APPLE_IDENTITY` - Developer ID identity name (e.g., "Developer ID Application: Your Name (TEAMID)")
 - `APPLE_ID` - Apple ID email for notarization
 - `APPLE_APP_PASSWORD` - App-specific password for Apple ID
 - `APPLE_TEAM_ID` - 10-character team ID
-- `KEYCHAIN_PASSWORD` - Temporary keychain password (can be any value)
-- `GH_TOKEN` - GitHub personal access token with repo permissions for committing
+
+Repository secret:
+- `PAT_FOR_BUMP_HOMEBREW` - token used by `brew bump-cask-pr` for the official Homebrew cask
+
+Tap commits and releases use the built-in `GITHUB_TOKEN`; `GH_TOKEN` and `KEYCHAIN_PASSWORD` are no longer used.
 
 ## Making Changes to the Cask
 

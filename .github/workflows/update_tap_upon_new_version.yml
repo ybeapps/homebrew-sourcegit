@@ -1,5 +1,16 @@
 name: Auto Sign and Update SourceGit
 
+# Flow:
+#   detect   (no secrets)  find the target version, decide whether to sign
+#   download (no secrets)  fetch the unsigned upstream zips, record SHA-256
+#   sign     (environment apple-signing, waits for your approval)
+#                          verify the zips' SHA-256, then sign and notarize
+#   publish  (contents: write, Homebrew PAT)
+#                          verify the DMGs' SHA-256, release, update casks
+#
+# The Apple secrets must live ONLY in the apple-signing environment, never at
+# repository level, so no job but "sign" can read them.
+
 on:
   # Manual trigger
   workflow_dispatch:
@@ -24,19 +35,40 @@ on:
   schedule:
     - cron: '0 0,6,12,18 * * *'
 
+# Only one run at a time. While a run waits for your approval, later scheduled
+# runs queue behind it (GitHub keeps one pending and cancels older pending
+# ones), so you never get a second approval request for the same version.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions: {}
+
 jobs:
-  check-and-sign:
-    runs-on: macos-latest
-    
+  # ============================================
+  # DETECT: decide what to do (no secrets)
+  # ============================================
+  detect:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.fetch_version.outputs.version }}
+      version_num: ${{ steps.fetch_version.outputs.version_num }}
+      version_changed: ${{ steps.version_check.outputs.version_changed }}
+      should_update: ${{ steps.version_check.outputs.should_update }}
+      already_signed: ${{ steps.check_signed.outputs.exists }}
+      should_sign: ${{ steps.decide.outputs.should_sign }}
+      tag_name: ${{ steps.release_info.outputs.tag_name }}
+      release_name: ${{ steps.release_info.outputs.release_name }}
+      is_prerelease: ${{ steps.release_info.outputs.is_prerelease }}
+
     steps:
       - name: Checkout tap repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          token: ${{ secrets.GH_TOKEN }}
-      
-      # ============================================
-      # VERSION DETECTION (from old workflow)
-      # ============================================
+          persist-credentials: false
+
       - name: Fetch latest release version
         id: fetch_version
         env:
@@ -78,161 +110,286 @@ jobs:
         run: |
           if [ -f "./Casks/sourcegit.rb" ]; then
             current_version=$(grep 'version ' ./Casks/sourcegit.rb | cut -d '"' -f 2)
-            echo "current_version=$current_version" >> $GITHUB_OUTPUT
+            echo "current_version=$current_version" >> "$GITHUB_OUTPUT"
             echo "📦 Current version in cask: $current_version"
           else
-            echo "current_version=" >> $GITHUB_OUTPUT
+            echo "current_version=" >> "$GITHUB_OUTPUT"
             echo "⚠️  No existing cask file found"
           fi
-      
+
       - name: Compare versions
         id: version_check
+        env:
+          LATEST: ${{ steps.fetch_version.outputs.version_num }}
+          CURRENT: ${{ steps.current_version.outputs.current_version }}
+          FORCE: ${{ github.event.inputs.force_update }}
         run: |
-          LATEST="${{ steps.fetch_version.outputs.version_num }}"
-          CURRENT="${{ steps.current_version.outputs.current_version }}"
-          FORCE="${{ github.event.inputs.force_update }}"
-
           # Determine if version actually changed
           if [ "$LATEST" != "$CURRENT" ]; then
             VERSION_CHANGED="true"
-            echo "version_changed=true" >> $GITHUB_OUTPUT
           else
             VERSION_CHANGED="false"
-            echo "version_changed=false" >> $GITHUB_OUTPUT
           fi
+          echo "version_changed=$VERSION_CHANGED" >> "$GITHUB_OUTPUT"
 
           if [ "$FORCE" == "true" ]; then
             echo "🔨 Force update enabled. Proceeding regardless of version."
-            echo "should_update=true" >> $GITHUB_OUTPUT
+            echo "should_update=true" >> "$GITHUB_OUTPUT"
           elif [ "$VERSION_CHANGED" == "true" ]; then
-            echo "✅ Versions differ ($CURRENT → $LATEST). Proceeding with signing."
-            echo "should_update=true" >> $GITHUB_OUTPUT
+            echo "✅ Versions differ ($CURRENT → $LATEST). Proceeding."
+            echo "should_update=true" >> "$GITHUB_OUTPUT"
           else
             echo "✨ Versions are the same ($CURRENT). No action needed."
             echo "💡 Use 'Force update' checkbox to update anyway."
-            echo "should_update=false" >> $GITHUB_OUTPUT
+            echo "should_update=false" >> "$GITHUB_OUTPUT"
           fi
-      
-      # ============================================
-      # CHECK IF ALREADY SIGNED
-      # ============================================
+
       - name: Check if already signed
         id: check_signed
         if: steps.version_check.outputs.should_update == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.fetch_version.outputs.version }}
+          FORCE: ${{ github.event.inputs.force_update }}
         run: |
-          VERSION="${{ steps.fetch_version.outputs.version }}"
-          FORCE="${{ github.event.inputs.force_update }}"
-          
           if [ "$FORCE" == "true" ]; then
-            echo "exists=false" >> $GITHUB_OUTPUT
+            echo "exists=false" >> "$GITHUB_OUTPUT"
             echo "🔨 Force update: Will re-sign even if release exists"
-          elif gh release view "${VERSION}-signed" &>/dev/null; then
-            echo "exists=true" >> $GITHUB_OUTPUT
+          elif gh release view "${VERSION}-signed" --repo "$GITHUB_REPOSITORY" &>/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "✅ Version ${VERSION} already signed"
           else
-            echo "exists=false" >> $GITHUB_OUTPUT
+            echo "exists=false" >> "$GITHUB_OUTPUT"
             echo "🔨 Version ${VERSION} needs signing"
           fi
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      
-      # ============================================
-      # DELETE OLD RELEASE IF PRODUCTION RETRY
-      # ============================================
-      - name: Delete old signed release (if production retry)
-        if: steps.version_check.outputs.should_update == 'true' && github.event.inputs.force_update == 'true' && github.event.inputs.production_retry == 'true'
-        run: |
-          VERSION="${{ steps.fetch_version.outputs.version }}"
 
-          if gh release view "${VERSION}-signed" &>/dev/null; then
-            echo "🗑️  Deleting existing production release for retry..."
-            gh release delete "${VERSION}-signed" --yes --cleanup-tag
-            echo "✅ Old release deleted"
-          else
-            echo "ℹ️  No existing release to delete"
-          fi
+      - name: Decide whether to sign
+        id: decide
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      
-      # ============================================
-      # DOWNLOAD AND SIGN (new workflow)
-      # ============================================
-      - name: Download SourceGit
-        if: steps.version_check.outputs.should_update == 'true' && steps.check_signed.outputs.exists == 'false'
+          SHOULD_UPDATE: ${{ steps.version_check.outputs.should_update }}
+          EXISTS: ${{ steps.check_signed.outputs.exists }}
         run: |
-          VERSION="${{ steps.fetch_version.outputs.version }}"
-          VERSION_NUM="${{ steps.fetch_version.outputs.version_num }}"
+          if [ "$SHOULD_UPDATE" == "true" ] && [ "$EXISTS" == "false" ]; then
+            echo "should_sign=true" >> "$GITHUB_OUTPUT"
+            echo "✍️  This run will ask for your approval to sign."
+          else
+            echo "should_sign=false" >> "$GITHUB_OUTPUT"
+            echo "ℹ️  Nothing to sign; no approval will be requested."
+          fi
+
+      - name: Determine release tag and type
+        id: release_info
+        if: steps.version_check.outputs.should_update == 'true'
+        env:
+          VERSION: ${{ steps.fetch_version.outputs.version }}
+          FORCE: ${{ github.event.inputs.force_update }}
+          PRODUCTION_RETRY: ${{ github.event.inputs.production_retry }}
+          VERSION_CHANGED: ${{ steps.version_check.outputs.version_changed }}
+        run: |
+          # Determine release type
+          if [ "$FORCE" == "true" ] && [ "$VERSION_CHANGED" != "true" ] && [ "$PRODUCTION_RETRY" != "true" ]; then
+            # Same version + force + NOT production retry = test release
+            TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+            TAG_NAME="${VERSION}-signed-test-${TIMESTAMP}"
+            RELEASE_NAME="SourceGit ${VERSION} (Test Build - ${TIMESTAMP})"
+            IS_PRERELEASE="true"
+            echo "🧪 Will create TEST release: $TAG_NAME"
+          else
+            # All other cases = production release
+            TAG_NAME="${VERSION}-signed"
+            RELEASE_NAME="SourceGit ${VERSION} (Signed & Notarized)"
+            IS_PRERELEASE="false"
+            echo "✅ Will create PRODUCTION release: $TAG_NAME"
+          fi
+
+          {
+            echo "tag_name=$TAG_NAME"
+            echo "release_name=$RELEASE_NAME"
+            echo "is_prerelease=$IS_PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+  # ============================================
+  # DOWNLOAD: fetch unsigned zips, record hashes (no secrets, no token)
+  # ============================================
+  download:
+    needs: detect
+    if: needs.detect.outputs.should_sign == 'true'
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      sha256_arm64: ${{ steps.hash.outputs.sha256_arm64 }}
+      sha256_x64: ${{ steps.hash.outputs.sha256_x64 }}
+
+    steps:
+      - name: Download SourceGit
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          VERSION_NUM: ${{ needs.detect.outputs.version_num }}
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/sourcegit-org/sourcegit/releases/download/${VERSION}"
 
           echo "📥 Downloading SourceGit ${VERSION} for both architectures..."
+          curl -fL --proto '=https' --tlsv1.2 -o sourcegit-arm64.zip \
+            "${BASE}/sourcegit_${VERSION_NUM}.osx-arm64.zip"
+          curl -fL --proto '=https' --tlsv1.2 -o sourcegit-x64.zip \
+            "${BASE}/sourcegit_${VERSION_NUM}.osx-x64.zip"
 
-          # Download ARM64 version
-          echo "📥 Downloading ARM64 version..."
-          curl -L -o sourcegit-arm64.zip \
-            "https://github.com/sourcegit-org/sourcegit/releases/download/${VERSION}/sourcegit_${VERSION_NUM}.osx-arm64.zip"
+      - name: Check zip contents
+        run: |
+          set -euo pipefail
+          for ARCH in arm64 x64; do
+            ZIP="sourcegit-${ARCH}.zip"
+            unzip -Z1 "$ZIP" > "entries-${ARCH}.txt"
+            # Every entry must sit inside SourceGit.app/, none may climb out
+            # of the extraction folder, and no symlinks (they could point
+            # outside it when the zip is extracted in the signing job).
+            if grep -qvE '^SourceGit\.app/' "entries-${ARCH}.txt"; then
+              echo "❌ ${ZIP} has entries outside SourceGit.app/" >&2
+              exit 1
+            fi
+            if grep -qE '(^|/)\.\.(/|$)' "entries-${ARCH}.txt"; then
+              echo "❌ ${ZIP} has '..' path entries" >&2
+              exit 1
+            fi
+            unzip -Z "$ZIP" > "info-${ARCH}.txt"
+            if grep -q '^l' "info-${ARCH}.txt"; then
+              echo "❌ ${ZIP} contains symlinks" >&2
+              exit 1
+            fi
+            echo "✅ ${ZIP}: $(wc -l < "entries-${ARCH}.txt") entries, all inside SourceGit.app/"
+          done
 
-          # Download x64 version
-          echo "📥 Downloading x64 version..."
-          curl -L -o sourcegit-x64.zip \
-            "https://github.com/sourcegit-org/sourcegit/releases/download/${VERSION}/sourcegit_${VERSION_NUM}.osx-x64.zip"
+      - name: Record SHA-256
+        id: hash
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+        run: |
+          set -euo pipefail
+          SHA_ARM64=$(sha256sum sourcegit-arm64.zip | cut -d' ' -f1)
+          SHA_X64=$(sha256sum sourcegit-x64.zip | cut -d' ' -f1)
+          echo "sha256_arm64=$SHA_ARM64" >> "$GITHUB_OUTPUT"
+          echo "sha256_x64=$SHA_X64" >> "$GITHUB_OUTPUT"
 
-          # Extract ARM64
-          echo "📦 Extracting ARM64..."
-          mkdir -p arm64
+          # Which commit the upstream tag points at right now.
+          TAG_COMMIT=$(git ls-remote https://github.com/sourcegit-org/sourcegit \
+            "refs/tags/${VERSION}^{}" "refs/tags/${VERSION}" | head -1 | cut -f1)
+
+          {
+            echo "### ✍️ Waiting for your approval to sign SourceGit ${VERSION}"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Upstream tag | \`${VERSION}\` |"
+            echo "| Tag commit | \`${TAG_COMMIT:-unknown}\` |"
+            echo "| arm64 zip SHA-256 | \`${SHA_ARM64}\` |"
+            echo "| x64 zip SHA-256 | \`${SHA_X64}\` |"
+            echo ""
+            echo "The sign job signs only zips with exactly these hashes."
+            echo ""
+            echo "Upstream release: https://github.com/sourcegit-org/sourcegit/releases/tag/${VERSION}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned zips
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-zips
+          path: |
+            sourcegit-arm64.zip
+            sourcegit-x64.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  # ============================================
+  # SIGN: only job with Apple secrets; waits for your approval
+  # ============================================
+  sign:
+    needs: [detect, download]
+    if: needs.detect.outputs.should_sign == 'true'
+    runs-on: macos-latest
+    environment: apple-signing
+    permissions: {}
+    timeout-minutes: 90
+    outputs:
+      sha256_arm64: ${{ steps.sha256.outputs.sha256_arm64 }}
+      sha256_x64: ${{ steps.sha256.outputs.sha256_x64 }}
+
+    steps:
+      - name: Download unsigned zips
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-zips
+
+      - name: Verify zips match the recorded hashes
+        env:
+          EXPECTED_ARM64: ${{ needs.download.outputs.sha256_arm64 }}
+          EXPECTED_X64: ${{ needs.download.outputs.sha256_x64 }}
+        run: |
+          set -euo pipefail
+          check() {
+            local file="$1" expected="$2" actual
+            if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "❌ No valid expected hash for ${file}" >&2
+              exit 1
+            fi
+            actual=$(shasum -a 256 "$file" | cut -d' ' -f1)
+            if [ "$actual" != "$expected" ]; then
+              echo "❌ ${file}: SHA-256 ${actual} does not match recorded ${expected}" >&2
+              exit 1
+            fi
+            echo "✅ ${file}: ${actual}"
+          }
+          check sourcegit-arm64.zip "$EXPECTED_ARM64"
+          check sourcegit-x64.zip "$EXPECTED_X64"
+
+      - name: Extract
+        run: |
+          set -euo pipefail
+          mkdir -p arm64 x64
           unzip -q sourcegit-arm64.zip -d arm64
-
-          # Extract x64
-          echo "📦 Extracting x64..."
-          mkdir -p x64
           unzip -q sourcegit-x64.zip -d x64
 
-          ls -la arm64/
-          ls -la x64/
-
-          if [ ! -d "arm64/SourceGit.app" ]; then
-            echo "❌ ARM64 SourceGit.app not found after extraction"
-            exit 1
-          fi
-
-          if [ ! -d "x64/SourceGit.app" ]; then
-            echo "❌ x64 SourceGit.app not found after extraction"
-            exit 1
-          fi
-
+          for ARCH in arm64 x64; do
+            if [ ! -d "${ARCH}/SourceGit.app" ]; then
+              echo "❌ ${ARCH} SourceGit.app not found after extraction" >&2
+              exit 1
+            fi
+          done
           echo "✅ Both ARM64 and x64 apps extracted and ready for signing"
-      
+
       - name: Import signing certificate
-        if: steps.version_check.outputs.should_update == 'true' && steps.check_signed.outputs.exists == 'false'
         env:
           CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: |
+          set -euo pipefail
           echo "🔐 Setting up keychain..."
-          
-          # Create temporary keychain
+
+          # Random per-run keychain password; it never leaves this step.
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+
           security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           security default-keychain -s build.keychain
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           security set-keychain-settings -t 3600 -u build.keychain
-          
-          # Decode and import certificate
-          echo "$CERTIFICATE_BASE64" | base64 --decode > certificate.p12
-          security import certificate.p12 \
+
+          CERT_FILE="$RUNNER_TEMP/certificate.p12"
+          echo "$CERTIFICATE_BASE64" | base64 --decode > "$CERT_FILE"
+          security import "$CERT_FILE" \
             -k build.keychain \
             -P "$CERTIFICATE_PASSWORD" \
             -T /usr/bin/codesign \
             -T /usr/bin/productsign
-          
-          # Allow codesign access
+          rm -f "$CERT_FILE"
+
           security set-key-partition-list -S apple-tool:,apple: \
             -s -k "$KEYCHAIN_PASSWORD" build.keychain
-          
-          # List identities to verify
+
           echo "✅ Available identities:"
           security find-identity -v
-      
+
       - name: Sign application
-        if: steps.version_check.outputs.should_update == 'true' && steps.check_signed.outputs.exists == 'false'
         env:
           APPLE_IDENTITY: ${{ secrets.APPLE_IDENTITY }}
         run: |
@@ -290,213 +447,240 @@ jobs:
           done
 
           echo "✅ Both architectures signed! Moving to notarization..."
-          
+
       - name: Create DMG
-        if: steps.version_check.outputs.should_update == 'true' && steps.check_signed.outputs.exists == 'false'
         env:
           APPLE_IDENTITY: ${{ secrets.APPLE_IDENTITY }}
+          VERSION: ${{ needs.detect.outputs.version }}
         run: |
-          VERSION="${{ steps.fetch_version.outputs.version }}"
-
+          set -euo pipefail
           echo "📦 Creating DMGs for both architectures..."
 
-          # Create ARM64 DMG
-          echo "📦 Creating ARM64 DMG..."
-          hdiutil create -volname "SourceGit" \
-            -srcfolder arm64/SourceGit.app \
-            -ov -format UDZO \
-            SourceGit-${VERSION}-arm64-signed.dmg
+          for ARCH in arm64 x64; do
+            DMG="SourceGit-${VERSION}-${ARCH}-signed.dmg"
+            echo "📦 Creating ${ARCH} DMG..."
+            hdiutil create -volname "SourceGit" \
+              -srcfolder "${ARCH}/SourceGit.app" \
+              -ov -format UDZO \
+              "$DMG"
 
-          # Sign the ARM64 DMG
-          codesign --force --sign "$APPLE_IDENTITY" \
-            --timestamp \
-            SourceGit-${VERSION}-arm64-signed.dmg
+            codesign --force --sign "$APPLE_IDENTITY" \
+              --timestamp \
+              "$DMG"
 
-          # Verify ARM64 DMG signature
-          codesign --verify --verbose SourceGit-${VERSION}-arm64-signed.dmg
-
-          # Create x64 DMG
-          echo "📦 Creating x64 DMG..."
-          hdiutil create -volname "SourceGit" \
-            -srcfolder x64/SourceGit.app \
-            -ov -format UDZO \
-            SourceGit-${VERSION}-x64-signed.dmg
-
-          # Sign the x64 DMG
-          codesign --force --sign "$APPLE_IDENTITY" \
-            --timestamp \
-            SourceGit-${VERSION}-x64-signed.dmg
-
-          # Verify x64 DMG signature
-          codesign --verify --verbose SourceGit-${VERSION}-x64-signed.dmg
+            codesign --verify --verbose "$DMG"
+          done
 
           echo "✅ Both DMGs created and signed!"
-      
+
       - name: Notarize application
-        if: steps.version_check.outputs.should_update == 'true' && steps.check_signed.outputs.exists == 'false'
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          VERSION: ${{ needs.detect.outputs.version }}
         run: |
-          VERSION="${{ steps.fetch_version.outputs.version }}"
-
+          set -euo pipefail
           echo "🍎 Submitting both DMGs for notarization..."
 
-          # Notarize ARM64 DMG
-          echo "🍎 Submitting ARM64 DMG for notarization..."
-          xcrun notarytool submit SourceGit-${VERSION}-arm64-signed.dmg \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_APP_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait \
-            --timeout 30m
+          for ARCH in arm64 x64; do
+            DMG="SourceGit-${VERSION}-${ARCH}-signed.dmg"
+            echo "🍎 Submitting ${ARCH} DMG for notarization..."
+            xcrun notarytool submit "$DMG" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --wait \
+              --timeout 30m
 
-          echo "📎 Stapling ARM64 notarization ticket..."
-          xcrun stapler staple SourceGit-${VERSION}-arm64-signed.dmg
+            echo "📎 Stapling ${ARCH} notarization ticket..."
+            xcrun stapler staple "$DMG"
 
-          echo "✅ Verifying ARM64 notarization..."
-          spctl --assess --type open --context context:primary-signature \
-            -vv SourceGit-${VERSION}-arm64-signed.dmg
-
-          # Notarize x64 DMG
-          echo "🍎 Submitting x64 DMG for notarization..."
-          xcrun notarytool submit SourceGit-${VERSION}-x64-signed.dmg \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_APP_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait \
-            --timeout 30m
-
-          echo "📎 Stapling x64 notarization ticket..."
-          xcrun stapler staple SourceGit-${VERSION}-x64-signed.dmg
-
-          echo "✅ Verifying x64 notarization..."
-          spctl --assess --type open --context context:primary-signature \
-            -vv SourceGit-${VERSION}-x64-signed.dmg
+            echo "✅ Verifying ${ARCH} notarization..."
+            spctl --assess --type open --context context:primary-signature \
+              -vv "$DMG"
+          done
 
           echo "✅ Both DMGs notarized successfully!"
-      
+
       - name: Calculate SHA256
-        if: steps.version_check.outputs.should_update == 'true' && steps.check_signed.outputs.exists == 'false'
         id: sha256
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
         run: |
-          VERSION="${{ steps.fetch_version.outputs.version }}"
-
-          # Calculate SHA256 for ARM64 DMG
-          SHA256_ARM64=$(shasum -a 256 SourceGit-${VERSION}-arm64-signed.dmg | cut -d' ' -f1)
-          echo "sha256_arm64=$SHA256_ARM64" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          SHA256_ARM64=$(shasum -a 256 "SourceGit-${VERSION}-arm64-signed.dmg" | cut -d' ' -f1)
+          SHA256_X64=$(shasum -a 256 "SourceGit-${VERSION}-x64-signed.dmg" | cut -d' ' -f1)
+          echo "sha256_arm64=$SHA256_ARM64" >> "$GITHUB_OUTPUT"
+          echo "sha256_x64=$SHA256_X64" >> "$GITHUB_OUTPUT"
           echo "📝 ARM64 SHA256: $SHA256_ARM64"
-
-          # Calculate SHA256 for x64 DMG
-          SHA256_X64=$(shasum -a 256 SourceGit-${VERSION}-x64-signed.dmg | cut -d' ' -f1)
-          echo "sha256_x64=$SHA256_X64" >> $GITHUB_OUTPUT
           echo "📝 x64 SHA256: $SHA256_X64"
 
-      - name: Determine release tag and type
-        if: steps.version_check.outputs.should_update == 'true' && steps.check_signed.outputs.exists == 'false'
-        id: release_info
-        run: |
-          VERSION="${{ steps.fetch_version.outputs.version }}"
-          FORCE="${{ github.event.inputs.force_update }}"
-          PRODUCTION_RETRY="${{ github.event.inputs.production_retry }}"
-          VERSION_CHANGED="${{ steps.version_check.outputs.version_changed }}"
+      - name: Upload signed DMGs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-dmgs
+          path: SourceGit-*-signed.dmg
+          retention-days: 7
+          if-no-files-found: error
 
-          # Determine release type
-          if [ "$FORCE" == "true" ] && [ "$VERSION_CHANGED" != "true" ] && [ "$PRODUCTION_RETRY" != "true" ]; then
-            # Same version + force + NOT production retry = test release
-            TIMESTAMP=$(date +%Y%m%d-%H%M%S)
-            TAG_NAME="${VERSION}-signed-test-${TIMESTAMP}"
-            RELEASE_NAME="SourceGit ${VERSION} (Test Build - ${TIMESTAMP})"
-            IS_PRERELEASE="true"
-            echo "🧪 Creating TEST release: $TAG_NAME"
+      - name: Cleanup
+        if: always()
+        run: |
+          security delete-keychain build.keychain 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/certificate.p12" entitlements.plist
+          echo "🧹 Cleanup complete"
+
+  # ============================================
+  # PUBLISH: release and casks (no Apple secrets)
+  # ============================================
+  publish:
+    needs: [detect, sign]
+    # Runs after a successful signing, or when the version was already signed
+    # earlier and only the cask needs updating. A failed or rejected signing
+    # stops here.
+    if: >-
+      always() &&
+      needs.detect.result == 'success' &&
+      needs.detect.outputs.should_update == 'true' &&
+      (needs.sign.result == 'success' ||
+       (needs.sign.result == 'skipped' && needs.detect.outputs.already_signed == 'true'))
+    runs-on: macos-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout tap repo
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Download signed DMGs
+        if: needs.sign.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: signed-dmgs
+
+      - name: Verify DMGs match the signed hashes
+        id: sha256
+        if: needs.sign.result == 'success'
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          EXPECTED_ARM64: ${{ needs.sign.outputs.sha256_arm64 }}
+          EXPECTED_X64: ${{ needs.sign.outputs.sha256_x64 }}
+        run: |
+          set -euo pipefail
+          check() {
+            local file="$1" expected="$2" actual
+            if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "❌ No valid expected hash for ${file}" >&2
+              exit 1
+            fi
+            actual=$(shasum -a 256 "$file" | cut -d' ' -f1)
+            if [ "$actual" != "$expected" ]; then
+              echo "❌ ${file}: SHA-256 ${actual} does not match signed ${expected}" >&2
+              exit 1
+            fi
+            echo "✅ ${file}: ${actual}"
+          }
+          check "SourceGit-${VERSION}-arm64-signed.dmg" "$EXPECTED_ARM64"
+          check "SourceGit-${VERSION}-x64-signed.dmg" "$EXPECTED_X64"
+          echo "sha256_arm64=$EXPECTED_ARM64" >> "$GITHUB_OUTPUT"
+          echo "sha256_x64=$EXPECTED_X64" >> "$GITHUB_OUTPUT"
+
+      - name: Delete old signed release (if production retry)
+        if: needs.sign.result == 'success' && github.event.inputs.force_update == 'true' && github.event.inputs.production_retry == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.detect.outputs.version }}
+        run: |
+          if gh release view "${VERSION}-signed" &>/dev/null; then
+            echo "🗑️  Deleting existing production release for retry..."
+            gh release delete "${VERSION}-signed" --yes --cleanup-tag
+            echo "✅ Old release deleted"
           else
-            # All other cases = production release
-            # - New version
-            # - Same version + production_retry=true
-            # - Automatic trigger
-            TAG_NAME="${VERSION}-signed"
-            RELEASE_NAME="SourceGit ${VERSION} (Signed & Notarized)"
-            IS_PRERELEASE="false"
-            echo "✅ Creating PRODUCTION release: $TAG_NAME"
+            echo "ℹ️  No existing release to delete"
           fi
 
-          echo "tag_name=$TAG_NAME" >> $GITHUB_OUTPUT
-          echo "release_name=$RELEASE_NAME" >> $GITHUB_OUTPUT
-          echo "is_prerelease=$IS_PRERELEASE" >> $GITHUB_OUTPUT
-
       - name: Create GitHub Release
-        if: steps.version_check.outputs.should_update == 'true' && steps.check_signed.outputs.exists == 'false'
-        uses: softprops/action-gh-release@v1
-        with:
-          files: |
-            SourceGit-${{ steps.fetch_version.outputs.version }}-arm64-signed.dmg
-            SourceGit-${{ steps.fetch_version.outputs.version }}-x64-signed.dmg
-          tag_name: ${{ steps.release_info.outputs.tag_name }}
-          name: ${{ steps.release_info.outputs.release_name }}
-          prerelease: ${{ steps.release_info.outputs.is_prerelease }}
-          body: |
-            **Signed and notarized build of SourceGit ${{ steps.fetch_version.outputs.version }}**
-
-            ${{ steps.release_info.outputs.is_prerelease == 'true' && '⚠️ **TEST BUILD** - For testing only. Production users should use the stable release.' || '- ✅ Production release' }}
-            - ✅ Code signed with Developer ID
-            - ✅ Notarized by Apple
-            - 📦 Available for both Apple Silicon (ARM64) and Intel (x64) Macs
-
-            Original release: https://github.com/sourcegit-org/sourcegit/releases/tag/${{ steps.fetch_version.outputs.version }}
-
-            **Checksums:**
-            - ARM64: `${{ steps.sha256.outputs.sha256_arm64 }}`
-            - x64: `${{ steps.sha256.outputs.sha256_x64 }}`
+        if: needs.sign.result == 'success'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      
-      # ============================================
-      # UPDATE CASK (from old workflow)
-      # ============================================
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.detect.outputs.version }}
+          TAG_NAME: ${{ needs.detect.outputs.tag_name }}
+          RELEASE_NAME: ${{ needs.detect.outputs.release_name }}
+          IS_PRERELEASE: ${{ needs.detect.outputs.is_prerelease }}
+          SHA_ARM64: ${{ steps.sha256.outputs.sha256_arm64 }}
+          SHA_X64: ${{ steps.sha256.outputs.sha256_x64 }}
+        run: |
+          set -euo pipefail
+          {
+            echo "**Signed and notarized build of SourceGit ${VERSION}**"
+            echo ""
+            if [ "$IS_PRERELEASE" == "true" ]; then
+              echo "⚠️ **TEST BUILD** - For testing only. Production users should use the stable release."
+            else
+              echo "- ✅ Production release"
+            fi
+            echo "- ✅ Code signed with Developer ID"
+            echo "- ✅ Notarized by Apple"
+            echo "- 📦 Available for both Apple Silicon (ARM64) and Intel (x64) Macs"
+            echo ""
+            echo "Original release: https://github.com/sourcegit-org/sourcegit/releases/tag/${VERSION}"
+            echo ""
+            echo "**Checksums:**"
+            echo "- ARM64: \`${SHA_ARM64}\`"
+            echo "- x64: \`${SHA_X64}\`"
+          } > release-notes.md
+
+          PRERELEASE_FLAG=""
+          if [ "$IS_PRERELEASE" == "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          gh release create "$TAG_NAME" \
+            "SourceGit-${VERSION}-arm64-signed.dmg" \
+            "SourceGit-${VERSION}-x64-signed.dmg" \
+            --title "$RELEASE_NAME" \
+            --notes-file release-notes.md \
+            $PRERELEASE_FLAG
+
       - name: Get SHA256 from existing release
-        if: steps.version_check.outputs.should_update == 'true' && steps.check_signed.outputs.exists == 'true'
+        if: needs.sign.result == 'skipped' && needs.detect.outputs.already_signed == 'true'
         id: existing_sha
-        run: |
-          VERSION="${{ steps.fetch_version.outputs.version }}"
-
-          # Download ARM64 DMG to calculate SHA
-          echo "📥 Downloading ARM64 DMG..."
-          curl -L -o temp-arm64.dmg \
-            "https://github.com/ybeapps/homebrew-sourcegit/releases/download/${VERSION}-signed/SourceGit-${VERSION}-arm64-signed.dmg"
-
-          SHA256_ARM64=$(shasum -a 256 temp-arm64.dmg | cut -d' ' -f1)
-          echo "sha256_arm64=$SHA256_ARM64" >> $GITHUB_OUTPUT
-          echo "📝 Existing ARM64 SHA256: $SHA256_ARM64"
-          rm temp-arm64.dmg
-
-          # Download x64 DMG to calculate SHA
-          echo "📥 Downloading x64 DMG..."
-          curl -L -o temp-x64.dmg \
-            "https://github.com/ybeapps/homebrew-sourcegit/releases/download/${VERSION}-signed/SourceGit-${VERSION}-x64-signed.dmg"
-
-          SHA256_X64=$(shasum -a 256 temp-x64.dmg | cut -d' ' -f1)
-          echo "sha256_x64=$SHA256_X64" >> $GITHUB_OUTPUT
-          echo "📝 Existing x64 SHA256: $SHA256_X64"
-          rm temp-x64.dmg
-      
-      - name: Update cask formula using brew bump-cask-pr
-        if: steps.version_check.outputs.should_update == 'true' && steps.release_info.outputs.is_prerelease != 'true'
         env:
-          VERSION: ${{ steps.fetch_version.outputs.version_num }}
-          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.GH_TOKEN }}
+          VERSION: ${{ needs.detect.outputs.version }}
         run: |
+          set -euo pipefail
+          for ARCH in arm64 x64; do
+            echo "📥 Downloading ${ARCH} DMG..."
+            curl -fL -o "temp-${ARCH}.dmg" \
+              "https://github.com/ybeapps/homebrew-sourcegit/releases/download/${VERSION}-signed/SourceGit-${VERSION}-${ARCH}-signed.dmg"
+            SHA=$(shasum -a 256 "temp-${ARCH}.dmg" | cut -d' ' -f1)
+            echo "sha256_${ARCH}=$SHA" >> "$GITHUB_OUTPUT"
+            echo "📝 Existing ${ARCH} SHA256: $SHA"
+            rm "temp-${ARCH}.dmg"
+          done
+
+      # ============================================
+      # UPDATE CASK
+      # ============================================
+      - name: Update cask formula
+        if: needs.detect.outputs.is_prerelease != 'true'
+        env:
+          VERSION: ${{ needs.detect.outputs.version_num }}
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA256_ARM64: ${{ steps.sha256.outputs.sha256_arm64 || steps.existing_sha.outputs.sha256_arm64 }}
+          SHA256_X64: ${{ steps.sha256.outputs.sha256_x64 || steps.existing_sha.outputs.sha256_x64 }}
+        run: |
+          set -euo pipefail
           echo "=== Adding tap ==="
           brew tap ybeapps/homebrew-sourcegit
           TAP_REPO=$(brew --repository ybeapps/homebrew-sourcegit)
           echo "📂 Tap repository: $TAP_REPO"
-          
-          echo "=== Updating cask with signed version ==="
-          # First, update the cask file to point to our signed release
-          SHA256_ARM64="${{ steps.sha256.outputs.sha256_arm64 || steps.existing_sha.outputs.sha256_arm64 }}"
-          SHA256_X64="${{ steps.sha256.outputs.sha256_x64 || steps.existing_sha.outputs.sha256_x64 }}"
-          VERSION_TAG="${{ steps.fetch_version.outputs.version }}"
 
+          echo "=== Updating cask with signed version ==="
           cat > "$TAP_REPO/Casks/sourcegit.rb" << EOF
           cask "sourcegit" do
             arch arm: "arm64", intel: "x64"
@@ -526,15 +710,15 @@ jobs:
             ]
           end
           EOF
-          
+
           echo "✅ Updated cask formula:"
           cat "$TAP_REPO/Casks/sourcegit.rb"
-          
+
           # Commit the changes in tap repo
           cd "$TAP_REPO"
           echo "=== Committing in tap repo ==="
           git add Casks/sourcegit.rb
-          
+
           if git diff --cached --quiet; then
             echo "⚠️  No changes to commit"
           else
@@ -543,40 +727,34 @@ jobs:
             git commit -m "Update SourceGit to version $VERSION (signed & notarized)"
             echo "✅ Committed changes"
           fi
-          
-          echo "=== Commit Debug ==="
-          echo "Git status after bump:"
-          git status
-          echo "Last 5 commits:"
+
           git log --oneline -5
-          
+
           cd - # Go back to original directory
-          
+
           # Fetch and merge changes
           git remote add local-other "$TAP_REPO"
           git fetch local-other
           git reset --hard local-other/main
-          
+
           echo "=== Final push ==="
-          git status
-          git push origin
-          git push origin main
-          
+          # Credentials only for this push (checkout does not keep them).
+          gh auth setup-git
+          git push origin HEAD:main
+
           echo "✅ Successfully updated homebrew tap!"
 
       # ============================================
       # UPDATE OFFICIAL HOMEBREW CASK
       # ============================================
       - name: Update official Homebrew cask
-        if: steps.version_check.outputs.should_update == 'true' && steps.release_info.outputs.is_prerelease != 'true'
+        if: needs.detect.outputs.is_prerelease != 'true'
         env:
-          VERSION: ${{ steps.fetch_version.outputs.version_num }}
+          VERSION: ${{ needs.detect.outputs.version_num }}
           HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.PAT_FOR_BUMP_HOMEBREW }}
         run: |
-          echo "🍺 Updating official Homebrew cask..."
-          echo "🔄 Creating pull request to update to version $VERSION..."
+          echo "🍺 Updating official Homebrew cask to version $VERSION..."
 
-          # Use brew bump-cask-pr to automatically create a PR
           # Must be fully qualified: our own tap (added in the previous step) is also
           # locally named "sourcegit" (ybeapps/homebrew-sourcegit -> ybeapps/sourcegit),
           # which otherwise shadows the official cask and gets rejected as "untrusted tap".
@@ -588,46 +766,23 @@ jobs:
             echo "Continuing anyway..."
           }
 
-      - name: Test release notification
-        if: steps.release_info.outputs.is_prerelease == 'true'
-        run: |
-          echo "🧪 ========================================"
-          echo "🧪 TEST RELEASE CREATED"
-          echo "🧪 ========================================"
-          echo ""
-          echo "Tag: ${{ steps.release_info.outputs.tag_name }}"
-          echo "URL: https://github.com/${{ github.repository }}/releases/tag/${{ steps.release_info.outputs.tag_name }}"
-          echo ""
-          echo "⚠️  This is a test release. Production release remains unchanged:"
-          echo "    https://github.com/${{ github.repository }}/releases/tag/${{ steps.fetch_version.outputs.version }}-signed"
-          echo ""
-          echo "✅ No cask updates performed (production users unaffected)"
-          echo "✅ No official Homebrew PR created"
-
-      - name: Cleanup
-        if: always()
-        run: |
-          security delete-keychain build.keychain 2>/dev/null || true
-          rm -f certificate.p12 entitlements.plist
-          echo "🧹 Cleanup complete"
-      
       - name: Summary
-        if: steps.version_check.outputs.should_update == 'true'
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          TAG_NAME: ${{ needs.detect.outputs.tag_name }}
+          IS_PRERELEASE: ${{ needs.detect.outputs.is_prerelease }}
         run: |
-          VERSION="${{ steps.fetch_version.outputs.version }}"
-          echo "### ✅ Workflow Complete!" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Version:** $VERSION" >> $GITHUB_STEP_SUMMARY
-          echo "**Status:** Signed, notarized, and published" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Actions Taken:**" >> $GITHUB_STEP_SUMMARY
-          echo "- ✅ Downloaded and signed both ARM64 and x64 builds" >> $GITHUB_STEP_SUMMARY
-          echo "- ✅ Notarized with Apple" >> $GITHUB_STEP_SUMMARY
-          echo "- ✅ Published to GitHub releases" >> $GITHUB_STEP_SUMMARY
-          echo "- ✅ Updated tap repository" >> $GITHUB_STEP_SUMMARY
-          echo "- 🔄 Attempted to update official Homebrew cask" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Installation:**" >> $GITHUB_STEP_SUMMARY
-          echo '```bash' >> $GITHUB_STEP_SUMMARY
-          echo "brew install --cask sourcegit" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
+          {
+            echo "### ✅ Workflow Complete!"
+            echo ""
+            echo "**Version:** $VERSION"
+            echo "**Release tag:** $TAG_NAME"
+            echo ""
+            if [ "$IS_PRERELEASE" == "true" ]; then
+              echo "🧪 Test release: no cask updates, no official Homebrew PR."
+            else
+              echo "- ✅ Published to GitHub releases"
+              echo "- ✅ Updated tap repository"
+              echo "- 🔄 Attempted to update official Homebrew cask"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
