@@ -271,9 +271,17 @@ jobs:
           echo "sha256_arm64=$SHA_ARM64" >> "$GITHUB_OUTPUT"
           echo "sha256_x64=$SHA_X64" >> "$GITHUB_OUTPUT"
 
-          # Which commit the upstream tag points at right now.
-          TAG_COMMIT=$(git ls-remote https://github.com/sourcegit-org/sourcegit \
-            "refs/tags/${VERSION}^{}" "refs/tags/${VERSION}" | head -1 | cut -f1)
+          # Which commit the upstream tag points at right now. For an
+          # annotated tag, ls-remote lists the tag object under
+          # refs/tags/X and the commit under refs/tags/X^{}; a lightweight
+          # tag has only refs/tags/X, which is then the commit itself.
+          TAG_REFS=$(git ls-remote https://github.com/sourcegit-org/sourcegit "refs/tags/${VERSION}" "refs/tags/${VERSION}^{}")
+          TAG_OBJECT=$(awk -v ref="refs/tags/${VERSION}" '$2 == ref { print $1 }' <<< "$TAG_REFS")
+          TAG_COMMIT=$(awk -v ref="refs/tags/${VERSION}^{}" '$2 == ref { print $1 }' <<< "$TAG_REFS")
+          if [ -z "$TAG_COMMIT" ]; then
+            TAG_COMMIT="$TAG_OBJECT"
+            TAG_OBJECT=""
+          fi
 
           {
             echo "### ✍️ Waiting for your approval to sign SourceGit ${VERSION}"
@@ -282,6 +290,9 @@ jobs:
             echo "|---|---|"
             echo "| Upstream tag | \`${VERSION}\` |"
             echo "| Tag commit | \`${TAG_COMMIT:-unknown}\` |"
+            if [ -n "$TAG_OBJECT" ]; then
+              echo "| Tag object (annotated tag) | \`${TAG_OBJECT}\` |"
+            fi
             echo "| arm64 zip SHA-256 | \`${SHA_ARM64}\` |"
             echo "| x64 zip SHA-256 | \`${SHA_X64}\` |"
             echo ""
