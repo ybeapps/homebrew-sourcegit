@@ -8,4 +8,4 @@ Run the following command:
 brew install --cask sourcegit
 ```
 
-Source Code of SourceGit can be found here: [SourceGit repo](https://github.com/sourcegit-scm/sourcegit)
+Source Code of SourceGit can be found here: [SourceGit repo](https://github.com/sourcegit-org/sourcegit)

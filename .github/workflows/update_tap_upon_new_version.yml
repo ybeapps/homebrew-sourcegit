@@ -55,7 +55,7 @@ jobs:
           else
             # Auto-detect latest version (scheduled run)
             latest_version=$(curl -sL -H "Authorization: token $GITHUB_TOKEN" \
-              https://api.github.com/repos/sourcegit-scm/sourcegit/releases/latest | \
+              https://api.github.com/repos/sourcegit-org/sourcegit/releases/latest | \
               jq -r ".tag_name")
 
             if [ -z "$latest_version" ] || [ "$latest_version" == "null" ]; then
@@ -166,12 +166,12 @@ jobs:
           # Download ARM64 version
           echo "📥 Downloading ARM64 version..."
           curl -L -o sourcegit-arm64.zip \
-            "https://github.com/sourcegit-scm/sourcegit/releases/download/${VERSION}/sourcegit_${VERSION_NUM}.osx-arm64.zip"
+            "https://github.com/sourcegit-org/sourcegit/releases/download/${VERSION}/sourcegit_${VERSION_NUM}.osx-arm64.zip"
 
           # Download x64 version
           echo "📥 Downloading x64 version..."
           curl -L -o sourcegit-x64.zip \
-            "https://github.com/sourcegit-scm/sourcegit/releases/download/${VERSION}/sourcegit_${VERSION_NUM}.osx-x64.zip"
+            "https://github.com/sourcegit-org/sourcegit/releases/download/${VERSION}/sourcegit_${VERSION_NUM}.osx-x64.zip"
 
           # Extract ARM64
           echo "📦 Extracting ARM64..."
@@ -441,7 +441,7 @@ jobs:
             - ✅ Notarized by Apple
             - 📦 Available for both Apple Silicon (ARM64) and Intel (x64) Macs
 
-            Original release: https://github.com/sourcegit-scm/sourcegit/releases/tag/${{ steps.fetch_version.outputs.version }}
+            Original release: https://github.com/sourcegit-org/sourcegit/releases/tag/${{ steps.fetch_version.outputs.version }}
 
             **Checksums:**
             - ARM64: `${{ steps.sha256.outputs.sha256_arm64 }}`
@@ -506,7 +506,7 @@ jobs:
             url "https://github.com/ybeapps/homebrew-sourcegit/releases/download/v#{version}-signed/SourceGit-v#{version}-#{arch}-signed.dmg"
             name "SourceGit"
             desc "Git GUI client"
-            homepage "https://github.com/sourcegit-scm/sourcegit"
+            homepage "https://github.com/sourcegit-org/sourcegit"
 
             livecheck do
               url :homepage

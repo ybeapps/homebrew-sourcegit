@@ -40,7 +40,7 @@ The workflow (`update_tap_upon_new_version.yml`) runs on:
 
 ### Workflow Process
 
-1. **Version Detection**: Fetches latest release from `sourcegit-scm/sourcegit` via GitHub API or uses manually specified version
+1. **Version Detection**: Fetches latest release from `sourcegit-org/sourcegit` via GitHub API or uses manually specified version
 2. **Version Comparison**: Compares with current version in `sourcegit.rb`, skips if unchanged (unless forced)
 3. **Check for Existing Signed Release**: Looks for `{VERSION}-signed` tag in this repo's releases
 4. **Download & Extract**: Downloads ARM64 zip from upstream (`sourcegit_{VERSION}.osx-arm64.zip`)
