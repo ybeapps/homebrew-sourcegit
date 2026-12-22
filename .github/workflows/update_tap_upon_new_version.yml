@@ -5,8 +5,9 @@ name: Auto Sign and Update SourceGit
 #   download (no secrets)  fetch the unsigned upstream zips, record SHA-256
 #   sign     (environment apple-signing, waits for your approval)
 #                          verify the zips' SHA-256, then sign and notarize
-#   publish  (contents: write, Homebrew PAT)
-#                          verify the DMGs' SHA-256, release, update casks
+#   publish  (contents: write, Linux)
+#                          verify the DMGs' SHA-256, release, update tap cask
+#   bump-official-cask (Homebrew PAT, macOS, may fail without failing the run)
 #
 # The Apple secrets must live ONLY in the apple-signing environment, never at
 # repository level, so no job but "sign" can read them.
@@ -556,7 +557,7 @@ jobs:
       needs.detect.outputs.should_update == 'true' &&
       (needs.sign.result == 'success' ||
        (needs.sign.result == 'skipped' && needs.detect.outputs.already_signed == 'true'))
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     permissions:
       contents: write
 
@@ -564,6 +565,7 @@ jobs:
       - name: Checkout tap repo
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          ref: main
           persist-credentials: false
 
       - name: Download signed DMGs
@@ -680,15 +682,12 @@ jobs:
         if: needs.detect.outputs.is_prerelease != 'true'
         env:
           VERSION: ${{ needs.detect.outputs.version_num }}
-          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHA256_ARM64: ${{ steps.sha256.outputs.sha256_arm64 || steps.existing_sha.outputs.sha256_arm64 }}
           SHA256_X64: ${{ steps.sha256.outputs.sha256_x64 || steps.existing_sha.outputs.sha256_x64 }}
         run: |
           set -euo pipefail
-          echo "=== Adding tap ==="
-          brew tap ybeapps/homebrew-sourcegit
-          TAP_REPO=$(brew --repository ybeapps/homebrew-sourcegit)
+          TAP_REPO="$GITHUB_WORKSPACE"
           echo "📂 Tap repository: $TAP_REPO"
 
           echo "=== Updating cask with signed version ==="
@@ -741,41 +740,12 @@ jobs:
 
           git log --oneline -5
 
-          cd - # Go back to original directory
-
-          # Fetch and merge changes
-          git remote add local-other "$TAP_REPO"
-          git fetch local-other
-          git reset --hard local-other/main
-
           echo "=== Final push ==="
           # Credentials only for this push (checkout does not keep them).
           gh auth setup-git
           git push origin HEAD:main
 
           echo "✅ Successfully updated homebrew tap!"
-
-      # ============================================
-      # UPDATE OFFICIAL HOMEBREW CASK
-      # ============================================
-      - name: Update official Homebrew cask
-        if: needs.detect.outputs.is_prerelease != 'true'
-        env:
-          VERSION: ${{ needs.detect.outputs.version_num }}
-          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.PAT_FOR_BUMP_HOMEBREW }}
-        run: |
-          echo "🍺 Updating official Homebrew cask to version $VERSION..."
-
-          # Must be fully qualified: our own tap (added in the previous step) is also
-          # locally named "sourcegit" (ybeapps/homebrew-sourcegit -> ybeapps/sourcegit),
-          # which otherwise shadows the official cask and gets rejected as "untrusted tap".
-          brew bump-cask-pr --version="$VERSION" homebrew/cask/sourcegit || {
-            echo "⚠️  Failed to create Homebrew PR. This might be because:"
-            echo "   - A PR already exists for this version"
-            echo "   - The version is already up to date"
-            echo "   - GitHub rate limits"
-            echo "Continuing anyway..."
-          }
 
       - name: Summary
         env:
@@ -797,3 +767,32 @@ jobs:
               echo "- 🔄 Attempted to update official Homebrew cask"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================
+  # UPDATE OFFICIAL HOMEBREW CASK (needs a Mac; never blocks the release)
+  # ============================================
+  bump-official-cask:
+    needs: [detect, publish]
+    if: always() && needs.publish.result == 'success' && needs.detect.outputs.is_prerelease != 'true'
+    runs-on: macos-latest
+    permissions: {}
+    continue-on-error: true
+
+    steps:
+      - name: Update official Homebrew cask
+        env:
+          VERSION: ${{ needs.detect.outputs.version_num }}
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.PAT_FOR_BUMP_HOMEBREW }}
+        run: |
+          echo "🍺 Updating official Homebrew cask to version $VERSION..."
+
+          # Must be fully qualified: our own tap (added in the previous step) is also
+          # locally named "sourcegit" (ybeapps/homebrew-sourcegit -> ybeapps/sourcegit),
+          # which otherwise shadows the official cask and gets rejected as "untrusted tap".
+          brew bump-cask-pr --version="$VERSION" homebrew/cask/sourcegit || {
+            echo "⚠️  Failed to create Homebrew PR. This might be because:"
+            echo "   - A PR already exists for this version"
+            echo "   - The version is already up to date"
+            echo "   - GitHub rate limits"
+            echo "Continuing anyway..."
+          }
