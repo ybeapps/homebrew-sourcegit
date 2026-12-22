@@ -18,13 +18,11 @@ on:
         type: boolean
         default: false
 
-  # Check 4x daily (fallback while verifying repository_dispatch)
+  # Check 4x daily for new upstream releases.
+  # repository_dispatch was removed on purpose: upstream must not be able to
+  # start this workflow or feed it input.
   schedule:
     - cron: '0 0,6,12,18 * * *'
-
-  # Triggered by SourceGit release workflow
-  repository_dispatch:
-    types: [new-sourcegit-release]
 
 jobs:
   check-and-sign:
@@ -43,34 +41,34 @@ jobs:
         id: fetch_version
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Passed through env, never interpolated into the script, so the
+          # value cannot inject shell commands.
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
+          set -euo pipefail
+
+          if [ -n "${INPUT_VERSION}" ]; then
             # Manual trigger with specific version
-            VERSION="${{ github.event.inputs.version }}"
-            VERSION_NUM="${VERSION#v}"
-          elif [ -n "${{ github.event.client_payload.version }}" ]; then
-            # Triggered by repository_dispatch from release checker
-            VERSION="${{ github.event.client_payload.version }}"
-            VERSION_NUM="${VERSION#v}"
+            VERSION="${INPUT_VERSION}"
           else
             # Auto-detect latest version (scheduled run)
-            latest_version=$(curl -sL -H "Authorization: token $GITHUB_TOKEN" \
+            VERSION=$(curl -sfL -H "Authorization: token $GITHUB_TOKEN" \
               https://api.github.com/repos/sourcegit-org/sourcegit/releases/latest | \
               jq -r ".tag_name")
-
-            if [ -z "$latest_version" ] || [ "$latest_version" == "null" ]; then
-              echo "❌ Failed to fetch latest version from GitHub API."
-              exit 1
-            fi
-
-            VERSION="$latest_version"
-            VERSION_NUM="${latest_version#v}"
           fi
 
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "version_num=$VERSION_NUM" >> $GITHUB_OUTPUT
+          # Upstream tag names are untrusted. Accept only vYYYY.NN
+          # (for example v2026.26) and stop on anything else.
+          if ! [[ "$VERSION" =~ ^v[0-9]{4}\.[0-9]{2}$ ]]; then
+            echo "❌ Rejected version string (expected vYYYY.NN)." >&2
+            exit 1
+          fi
+
+          VERSION_NUM="${VERSION#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_num=$VERSION_NUM" >> "$GITHUB_OUTPUT"
           echo "✅ Target version: $VERSION ($VERSION_NUM)"
-      
+
       - name: Get current version from sourcegit.rb
         id: current_version
         run: |
