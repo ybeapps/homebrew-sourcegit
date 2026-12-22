@@ -57,10 +57,14 @@ jobs:
               jq -r ".tag_name")
           fi
 
-          # Upstream tag names are untrusted. Accept only vYYYY.NN
-          # (for example v2026.26) and stop on anything else.
-          if ! [[ "$VERSION" =~ ^v[0-9]{4}\.[0-9]{2}$ ]]; then
-            echo "❌ Rejected version string (expected vYYYY.NN)." >&2
+          # Upstream tag names are untrusted. Accept "v", a digit, then up to
+          # 30 more letters, digits, dots, underscores or hyphens (max 32
+          # characters), e.g. v2026.26, v2026.26.1, v2026.27-rc1. None of
+          # these characters is special in the shell, URLs, file names or
+          # the cask, where later steps use this value.
+          VERSION_RE='^v[0-9][0-9A-Za-z._-]{0,30}$'
+          if ! [[ "$VERSION" =~ $VERSION_RE ]]; then
+            echo "❌ Rejected version string: must match ${VERSION_RE}" >&2
             exit 1
           fi
 
