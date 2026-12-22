@@ -144,8 +144,10 @@ Not running yet. Don't count on them until they're in the workflow.
 
 - A committed record of each approved tag's commit, with automatic
   moved-tag detection.
-- Building from the pinned commit instead of signing upstream's zips, so
-  what is reviewed is what is signed.
+- Proof that the zip being signed was built from the reviewed commit, by
+  one of two ways: signed build provenance published by upstream for each
+  zip, or building the app here from the pinned commit instead of signing
+  upstream's zips.
 - A lock file diff covering transitive NuGet dependencies.
 - Static analysis, secret scanning and a malware scan of the build, run in
   GitHub and blocking the signing when any of them fails or is skipped.
@@ -155,8 +157,10 @@ Not running yet. Don't count on them until they're in the workflow.
 - Malicious code written to look like normal Git client code.
 - Anything already present at or before the last approved version.
 - Changes injected at build time, for example by an MSBuild target inside a
-  NuGet package, that only show up in the binary. While upstream's zips are
-  signed, the binary is not built from the reviewed code at all.
+  NuGet package, that only show up in the binary.
+- Whether the zip really came from upstream's build of the tag. Upstream's
+  workflow builds it from the tag, but nothing proves the uploaded zip is
+  that build output.
 - A compromised package whose version didn't change, unless a vulnerability
   database already lists it.
 - Small harmless-looking steps spread across several releases.

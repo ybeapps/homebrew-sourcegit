@@ -31,9 +31,11 @@ Rules:
 Steps:
 1. Last approved version: the `version` in Casks/sourcegit.rb on the main
    branch of github.com/ybeapps/homebrew-sourcegit, as tag v<version>.
-2. Newest release: the highest vYYYY.NN tag from
-   `git ls-remote --tags --refs https://github.com/sourcegit-org/sourcegit`,
-   unless I name a version.
+2. Newest release: the newest published release of
+   github.com/sourcegit-org/sourcegit, as returned by
+   `curl -sf https://api.github.com/repos/sourcegit-org/sourcegit/releases/latest | jq -r .tag_name`,
+   unless I name a version. Stop if it doesn't match
+   `^v[0-9][0-9A-Za-z._-]{0,30}$`, the pattern the signing workflow accepts.
 3. If both are the same, reply with one line, "No new SourceGit release
    since vX.", and stop.
 4. Otherwise run every check in CHECKS.md (same repository) between the two
