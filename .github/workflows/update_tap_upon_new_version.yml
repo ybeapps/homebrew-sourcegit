@@ -2,7 +2,8 @@ name: Auto Sign and Update SourceGit
 
 # Flow:
 #   detect   (no secrets)  find the target version, decide whether to sign
-#   download (no secrets)  fetch the unsigned upstream zips, record SHA-256
+#   download (no secrets)  fetch the unsigned upstream zips, record SHA-256,
+#                          check upstream's signed build proof
 #   sign     (environment apple-signing, waits for your approval)
 #                          verify the zips' SHA-256, then sign and notarize
 #   publish  (contents: write, Linux)
@@ -210,13 +211,15 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   # ============================================
-  # DOWNLOAD: fetch unsigned zips, record hashes (no secrets, no token)
+  # DOWNLOAD: fetch unsigned zips, record hashes, check build proof
+  # (no secrets; only the build proof step gets the run's token)
   # ============================================
   download:
     needs: detect
     if: needs.detect.outputs.should_sign == 'true'
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      attestations: read
     outputs:
       sha256_arm64: ${{ steps.hash.outputs.sha256_arm64 }}
       sha256_x64: ${{ steps.hash.outputs.sha256_x64 }}
@@ -283,6 +286,7 @@ jobs:
             TAG_COMMIT="$TAG_OBJECT"
             TAG_OBJECT=""
           fi
+          echo "tag_commit=$TAG_COMMIT" >> "$GITHUB_OUTPUT"
 
           {
             echo "### ✍️ Waiting for your approval to sign SourceGit ${VERSION}"
@@ -301,6 +305,72 @@ jobs:
             echo ""
             echo "Upstream release: https://github.com/sourcegit-org/sourcegit/releases/tag/${VERSION}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # Upstream's release workflow can attest each zip: a signed record of
+      # the commit and workflow that built it. This checks that record for
+      # the exact zips the sign job will get. It only warns, unless the
+      # repository variable REQUIRE_BUILD_PROOF is "true": then anything but
+      # a valid proof for both zips stops the run before signing.
+      - name: Check signed build proof
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.detect.outputs.version }}
+          TAG_COMMIT: ${{ steps.hash.outputs.tag_commit }}
+          REQUIRE_BUILD_PROOF: ${{ vars.REQUIRE_BUILD_PROOF }}
+        run: |
+          set -uo pipefail
+          REPO="sourcegit-org/sourcegit"
+          WORKFLOW="${REPO}/.github/workflows/release.yml"
+          ALL_VALID=true
+          LINE="**Signed build proof:**"
+
+          for ARCH in arm64 x64; do
+            ZIP="sourcegit-${ARCH}.zip"
+            DIGEST="sha256:$(sha256sum "$ZIP" | cut -d' ' -f1)"
+
+            # "missing" only when GitHub answers that there is none; any
+            # other failure to ask is "error", never "missing" or "valid".
+            if ! [[ "$TAG_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+              RESULT="error"
+            elif ! COUNT=$(gh api "repos/${REPO}/attestations/${DIGEST}" \
+                --jq '.attestations | length' 2> "lookup-${ARCH}.txt"); then
+              if grep -q 'HTTP 404' "lookup-${ARCH}.txt"; then RESULT="missing"; else RESULT="error"; fi
+            elif [ "$COUNT" = "0" ]; then
+              RESULT="missing"
+            elif gh attestation verify "$ZIP" \
+                --repo "$REPO" \
+                --signer-workflow "$WORKFLOW" \
+                --source-ref "refs/tags/${VERSION}" \
+                --source-digest "$TAG_COMMIT" \
+                --deny-self-hosted-runners > "verify-${ARCH}.txt" 2>&1; then
+              RESULT="valid"
+            else
+              RESULT="failed"
+              cat "verify-${ARCH}.txt"
+            fi
+
+            case "$RESULT" in
+              valid)   LINE+=" ${ARCH} ✅ valid." ;;
+              missing) LINE+=" ${ARCH} ⚠️ missing (none published for this zip; if the release is minutes old, the next run checks again)." ;;
+              failed)  LINE+=" ${ARCH} ❌ failed (a proof exists but doesn't match upstream's release workflow at this tag's commit; don't approve until you know why)." ;;
+              error)   LINE+=" ${ARCH} ⚠️ could not check (see this step's log)." ;;
+            esac
+            echo "${ARCH}: ${RESULT}"
+            if [ "$RESULT" != "valid" ]; then
+              ALL_VALID=false
+              echo "::warning::Signed build proof for ${ZIP}: ${RESULT}"
+            fi
+          done
+
+          {
+            echo ""
+            echo "$LINE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$ALL_VALID" != "true" ] && [ "$REQUIRE_BUILD_PROOF" = "true" ]; then
+            echo "❌ REQUIRE_BUILD_PROOF is true and the proof is not valid for both zips" >&2
+            exit 1
+          fi
 
       - name: Upload unsigned zips
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

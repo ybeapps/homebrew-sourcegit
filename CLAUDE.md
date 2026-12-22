@@ -43,7 +43,7 @@ The workflow (`update_tap_upon_new_version.yml`) runs on:
 The workflow has four jobs. Only `sign` can read the Apple secrets, and it waits for manual approval.
 
 1. **detect** (no secrets): fetches the latest release from `sourcegit-org/sourcegit` (or uses the manual version), rejects any version not matching `^v[0-9][0-9A-Za-z._-]{0,30}$`, compares with `Casks/sourcegit.rb`, checks for an existing `{VERSION}-signed` release, and decides whether signing is needed. No approval is requested when nothing needs signing.
-2. **download** (no secrets, no token): downloads both upstream zips (`sourcegit_{VERSION}.osx-arm64.zip` and `.osx-x64.zip`), rejects zips with entries outside `SourceGit.app/`, `..` paths or symlinks, and records their SHA-256 in the run summary.
+2. **download** (no secrets; only the build proof step gets a read-only token): downloads both upstream zips (`sourcegit_{VERSION}.osx-arm64.zip` and `.osx-x64.zip`), rejects zips with entries outside `SourceGit.app/`, `..` paths or symlinks, records their SHA-256 in the run summary, and checks upstream's signed build proof for each zip (only warns unless the repository variable `REQUIRE_BUILD_PROOF` is `true`).
 3. **sign** (environment `apple-signing`, required reviewer): verifies the zips match the recorded SHA-256, then signs, packages into DMGs, notarizes and staples. Uses a random per-run keychain password.
 4. **publish** (`contents: write`): verifies the DMGs match the signed SHA-256, creates the `{VERSION}-signed` release, updates `Casks/sourcegit.rb` and opens the official Homebrew cask bump PR.
 

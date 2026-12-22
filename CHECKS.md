@@ -144,10 +144,12 @@ Not running yet. Don't count on them until they're in the workflow.
 
 - A committed record of each approved tag's commit, with automatic
   moved-tag detection.
-- Proof that the zip being signed was built from the reviewed commit, by
-  one of two ways: signed build provenance published by upstream for each
-  zip, or building the app here from the pinned commit instead of signing
-  upstream's zips.
+- Proof that the zip being signed was built from the reviewed commit. The
+  workflow already checks upstream's signed build proof for each zip and
+  shows "valid", "missing", "failed" or "could not check" in the approval
+  summary, but upstream doesn't publish one yet, and the check only warns
+  until the repository variable `REQUIRE_BUILD_PROOF` is `true`. Building
+  the app here from the pinned commit is the fallback if upstream declines.
 - A lock file diff covering transitive NuGet dependencies.
 - Static analysis, secret scanning and a malware scan of the build, run in
   GitHub and blocking the signing when any of them fails or is skipped.
@@ -158,9 +160,8 @@ Not running yet. Don't count on them until they're in the workflow.
 - Anything already present at or before the last approved version.
 - Changes injected at build time, for example by an MSBuild target inside a
   NuGet package, that only show up in the binary.
-- Whether the zip really came from upstream's build of the tag. Upstream's
-  workflow builds it from the tag, but nothing proves the uploaded zip is
-  that build output.
+- Whether the zip really came from upstream's build of the tag, until
+  upstream publishes signed build proof and `REQUIRE_BUILD_PROOF` is on.
 - A compromised package whose version didn't change, unless a vulnerability
   database already lists it.
 - Small harmless-looking steps spread across several releases.
