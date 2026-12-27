@@ -457,16 +457,16 @@ jobs:
             --report-format json --report-path ../gitleaks.json .) || RC=$?
 
           if [ "$RC" -eq 0 ]; then
-            echo "**Secrets scan:** ✅ nothing found in ${COMMITS} new commits." >> "$GITHUB_STEP_SUMMARY"
+            echo "**Secrets scan:** ✅ nothing found in ${COMMITS} new commits, up to \`${NEW_SHA:0:12}\`." >> "$GITHUB_STEP_SUMMARY"
           elif [ "$RC" -eq 1 ] && [ -s gitleaks.json ]; then
             {
-              echo "**Secrets scan:** ❌ possible secrets in the new commits. If one is a false positive, add its fingerprint to \`.github/gitleaksignore\` and run again."
+              echo "**Secrets scan:** ❌ possible secrets in the new commits, up to \`${NEW_SHA:0:12}\`. If one is a false positive, add its fingerprint to \`.github/gitleaksignore\` on main, then start a new run (by hand or the next scheduled one); re-running this run reads the old list."
               echo ""
               jq -r '.[] | "- `\(.Fingerprint)` (\(.RuleID), commit \(.Commit[0:12]))"' gitleaks.json
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           else
-            echo "**Secrets scan:** ❌ could not run (exit code ${RC}); see this step's log." >> "$GITHUB_STEP_SUMMARY"
+            echo "**Secrets scan:** ❌ could not run on the commits up to \`${NEW_SHA:0:12}\` (exit code ${RC}); see this step's log." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 
@@ -525,7 +525,7 @@ jobs:
           if [ -z "$LINES" ]; then
             echo "**Known vulnerabilities:** ✅ none listed for the $(grep -c . packages.txt) direct packages." >> "$GITHUB_STEP_SUMMARY"
           elif [ "$BLOCK" = true ]; then
-            printf '**Known vulnerabilities:** ❌ high, critical or unrated. To accept one, add its ID to `.github/osv-accepted.txt` and run again.\n\n%s' "$LINES" >> "$GITHUB_STEP_SUMMARY"
+            printf '**Known vulnerabilities:** ❌ high, critical or unrated. To accept one, add its ID to `.github/osv-accepted.txt` on main, then start a new run (by hand or the next scheduled one); re-running this run reads the old list.\n\n%s' "$LINES" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           else
             printf '**Known vulnerabilities:** ⚠️ only low, moderate or accepted ones.\n\n%s' "$LINES" >> "$GITHUB_STEP_SUMMARY"
