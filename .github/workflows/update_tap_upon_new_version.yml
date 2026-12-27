@@ -394,6 +394,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.should_sign == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
 
@@ -441,9 +442,13 @@ jobs:
           echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
           tar -xzf gitleaks.tar.gz gitleaks
 
-          # Fetch every changed file first, so a download error fails here
-          # instead of leaving gitleaks with less to read.
-          git -C upstream.git log -p --format= "${OLD_SHA}..${NEW_SHA}" > /dev/null
+          # Merge commits are read as a diff against their first parent, or
+          # what a merge adds would be missed. Fetch every changed file
+          # first, with the same range and options, so a download error
+          # fails here instead of leaving gitleaks with less to read.
+          LOG_OPTS="--diff-merges=first-parent ${OLD_SHA}..${NEW_SHA}"
+          # shellcheck disable=SC2086
+          git -C upstream.git log -p --format= $LOG_OPTS > /dev/null
           COMMITS=$(git -C upstream.git rev-list --count "${OLD_SHA}..${NEW_SHA}")
 
           # Our config and ignore list come from this repo; upstream's
@@ -453,7 +458,7 @@ jobs:
             --config ../tap/.github/gitleaks.toml \
             --gitleaks-ignore-path ../tap/.github/gitleaksignore \
             --ignore-gitleaks-allow \
-            --log-opts="${OLD_SHA}..${NEW_SHA}" \
+            --log-opts="$LOG_OPTS" \
             --report-format json --report-path ../gitleaks.json .) || RC=$?
 
           if [ "$RC" -eq 0 ]; then
@@ -514,10 +519,10 @@ jobs:
             fi
             if grep -qxF "$ID" <<< "$ACCEPTED"; then
               NOTE="accepted"
-            elif [[ "$SEVERITY" =~ ^(HIGH|CRITICAL|UNKNOWN)$ ]]; then
-              NOTE="blocks"; BLOCK=true
-            else
+            elif [[ "$SEVERITY" =~ ^(LOW|MODERATE|MEDIUM)$ ]]; then
               NOTE="warning"
+            else
+              NOTE="blocks"; BLOCK=true
             fi
             LINES+="- ${NAME} ${VERSION}: ${ID}, ${SEVERITY}, ${NOTE}"$'\n'
           done < vulns.txt
@@ -525,7 +530,7 @@ jobs:
           if [ -z "$LINES" ]; then
             echo "**Known vulnerabilities:** ✅ none listed for the $(grep -c . packages.txt) direct packages." >> "$GITHUB_STEP_SUMMARY"
           elif [ "$BLOCK" = true ]; then
-            printf '**Known vulnerabilities:** ❌ high, critical or unrated. To accept one, add its ID to `.github/osv-accepted.txt` on main, then start a new run (by hand or the next scheduled one); re-running this run reads the old list.\n\n%s' "$LINES" >> "$GITHUB_STEP_SUMMARY"
+            printf '**Known vulnerabilities:** ❌ at least one is not rated low or moderate. To accept one, add its ID to `.github/osv-accepted.txt` on main, then start a new run (by hand or the next scheduled one); re-running this run reads the old list.\n\n%s' "$LINES" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           else
             printf '**Known vulnerabilities:** ⚠️ only low, moderate or accepted ones.\n\n%s' "$LINES" >> "$GITHUB_STEP_SUMMARY"

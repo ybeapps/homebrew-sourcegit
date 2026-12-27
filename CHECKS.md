@@ -72,8 +72,8 @@ NEW_SHA=$(git rev-parse "$NEW^{commit}")
 6. **Known vulnerabilities** (Block on high or critical). Direct packages
    only; transitive ones need a `dotnet restore`, which evaluates upstream
    build files, so only do that on a throwaway machine. The workflow's
-   `scan` job runs this before your approval and blocks on high, critical
-   or unrated ones; accepted IDs go in `.github/osv-accepted.txt`.
+   `scan` job runs this before your approval and blocks on anything not
+   rated low or moderate; accepted IDs go in `.github/osv-accepted.txt`.
 
    ```shell
    git show "$NEW_SHA:src/SourceGit.csproj" \
@@ -113,7 +113,7 @@ NEW_SHA=$(git rev-parse "$NEW^{commit}")
    [gitleaks](https://github.com/gitleaks/gitleaks) installed:
 
    ```shell
-   gitleaks git --log-opts="$OLD_SHA..$NEW_SHA" .
+   gitleaks git --log-opts="--diff-merges=first-parent $OLD_SHA..$NEW_SHA" .
    ```
 
 10. **The upstream zips** (Block on a hash mismatch, Judge the rest). Both
@@ -171,5 +171,7 @@ Not running yet. Don't count on them until they're in the workflow.
 - Small harmless-looking steps spread across several releases.
 - Behavior driven by data the app downloads after it's signed.
 - Native code and binary resources that no scanner meaningfully reviews.
+- Code and packages inside the AvaloniaEdit submodule: the workflow's scan
+  reads only SourceGit's own history and packages.
 - Prompt injection in the diff that makes an AI report quieter, which is why
   the report only advises.
