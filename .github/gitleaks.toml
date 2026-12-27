@@ -1,0 +1,3 @@
+# Our own gitleaks config: the default rules. Upstream config is never used.
+[extend]
+useDefault = true

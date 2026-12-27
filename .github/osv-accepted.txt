@@ -1,0 +1,2 @@
+# OSV vulnerability IDs checked and accepted, one per line, with a reason.
+# Example: GHSA-xxxx-xxxx-xxxx  # not reachable in SourceGit, checked 2026-01-05

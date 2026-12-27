@@ -71,7 +71,9 @@ NEW_SHA=$(git rev-parse "$NEW^{commit}")
 
 6. **Known vulnerabilities** (Block on high or critical). Direct packages
    only; transitive ones need a `dotnet restore`, which evaluates upstream
-   build files, so only do that on a throwaway machine.
+   build files, so only do that on a throwaway machine. The workflow's
+   `scan` job runs this before your approval and blocks on high, critical
+   or unrated ones; accepted IDs go in `.github/osv-accepted.txt`.
 
    ```shell
    git show "$NEW_SHA:src/SourceGit.csproj" \
@@ -105,7 +107,9 @@ NEW_SHA=$(git rev-parse "$NEW^{commit}")
    git diff --numstat "$OLD_SHA" "$NEW_SHA" | awk '$1 == "-"'
    ```
 
-9. **Secrets in the diff** (Block if real). With
+9. **Secrets in the diff** (Block if real). The workflow's `scan` job runs
+   this before your approval; checked false positives go in
+   `.github/gitleaksignore`. By hand, with
    [gitleaks](https://github.com/gitleaks/gitleaks) installed:
 
    ```shell
@@ -151,8 +155,8 @@ Not running yet. Don't count on them until they're in the workflow.
   until the repository variable `REQUIRE_BUILD_PROOF` is `true`. Building
   the app here from the pinned commit is the fallback if upstream declines.
 - A lock file diff covering transitive NuGet dependencies.
-- Static analysis, secret scanning and a malware scan of the build, run in
-  GitHub and blocking the signing when any of them fails or is skipped.
+- Static analysis and a malware scan of the build, run in GitHub and
+  blocking the signing when either fails or is skipped.
 
 ## What these checks can't catch
 
