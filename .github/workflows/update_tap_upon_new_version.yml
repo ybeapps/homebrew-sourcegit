@@ -4,6 +4,8 @@ name: Auto Sign and Update SourceGit
 #   detect   (no secrets)  find the target version, decide whether to sign
 #   download (no secrets)  fetch the unsigned upstream zips, record SHA-256,
 #                          check upstream's signed build proof
+#   scan     (no secrets)  secrets and known vulnerabilities in the new
+#                          upstream version; a failure blocks signing
 #   sign     (environment apple-signing, waits for your approval)
 #                          verify the zips' SHA-256, then sign and notarize
 #   publish  (contents: write, Linux)
@@ -385,10 +387,160 @@ jobs:
           if-no-files-found: error
 
   # ============================================
+  # SCAN: secrets and known vulnerabilities in the new upstream version
+  # (no secrets; reads upstream's git history, never builds or runs it)
+  # ============================================
+  scan:
+    needs: detect
+    if: needs.detect.outputs.should_sign == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout tap repo
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          path: tap
+
+      - name: Resolve the commit range
+        id: range
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+        run: |
+          set -euo pipefail
+          # OLD is the last version this tap signed, NEW the one waiting.
+          # A bare clone has no working tree, so no config file that
+          # upstream commits (such as .gitleaksignore) can affect the scan.
+          OLD="v$(sed -n 's/^  version "\(.*\)"$/\1/p' tap/Casks/sourcegit.rb)"
+          git clone -q --bare --filter=blob:none \
+            https://github.com/sourcegit-org/sourcegit upstream.git
+          OLD_SHA=$(git -C upstream.git rev-parse --verify "refs/tags/${OLD}^{commit}")
+          NEW_SHA=$(git -C upstream.git rev-parse --verify "refs/tags/${VERSION}^{commit}")
+          if ! git -C upstream.git merge-base --is-ancestor "$OLD_SHA" "$NEW_SHA"; then
+            echo "❌ ${VERSION} (${NEW_SHA}) does not descend from ${OLD} (${OLD_SHA})" >&2
+            exit 1
+          fi
+          {
+            echo "old_sha=$OLD_SHA"
+            echo "new_sha=$NEW_SHA"
+          } >> "$GITHUB_OUTPUT"
+          echo "✅ Range ${OLD} (${OLD_SHA}) .. ${VERSION} (${NEW_SHA})"
+
+      - name: Scan new commits for secrets
+        env:
+          OLD_SHA: ${{ steps.range.outputs.old_sha }}
+          NEW_SHA: ${{ steps.range.outputs.new_sha }}
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          curl -fsSL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+
+          # Merge commits are read as a diff against their first parent, or
+          # what a merge adds would be missed. Fetch every changed file
+          # first, with the same range and options, so a download error
+          # fails here instead of leaving gitleaks with less to read.
+          LOG_OPTS="--diff-merges=first-parent ${OLD_SHA}..${NEW_SHA}"
+          # shellcheck disable=SC2086
+          git -C upstream.git log -p --format= $LOG_OPTS > /dev/null
+          COMMITS=$(git -C upstream.git rev-list --count "${OLD_SHA}..${NEW_SHA}")
+
+          # Our config and ignore list come from this repo; upstream's
+          # "gitleaks:allow" comments are ignored too.
+          RC=0
+          (cd upstream.git && ../gitleaks git --no-banner --redact \
+            --config ../tap/.github/gitleaks.toml \
+            --gitleaks-ignore-path ../tap/.github/gitleaksignore \
+            --ignore-gitleaks-allow \
+            --log-opts="$LOG_OPTS" \
+            --report-format json --report-path ../gitleaks.json .) || RC=$?
+
+          if [ "$RC" -eq 0 ]; then
+            echo "**Secrets scan:** ✅ nothing found in ${COMMITS} new commits, up to \`${NEW_SHA:0:12}\`." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$RC" -eq 1 ] && [ -s gitleaks.json ]; then
+            {
+              echo "**Secrets scan:** ❌ possible secrets in the new commits, up to \`${NEW_SHA:0:12}\`. If one is a false positive, add its fingerprint to \`.github/gitleaksignore\` on main, then start a new run (by hand or the next scheduled one); re-running this run reads the old list."
+              echo ""
+              jq -r '.[] | "- `\(.Fingerprint)` (\(.RuleID), commit \(.Commit[0:12]))"' gitleaks.json
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          else
+            echo "**Secrets scan:** ❌ could not run on the commits up to \`${NEW_SHA:0:12}\` (exit code ${RC}); see this step's log." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Check direct packages for known vulnerabilities
+        env:
+          NEW_SHA: ${{ steps.range.outputs.new_sha }}
+        run: |
+          set -euo pipefail
+          # Direct PackageReference entries only. Indirect packages would
+          # need a restore, which evaluates upstream build files.
+          git -C upstream.git grep -h -E 'PackageReference' "$NEW_SHA" -- '*.csproj' '*.props' '*.targets' > refs.txt || true
+          sed -nE 's/.*PackageReference Include="([A-Za-z0-9._-]+)" Version="([0-9A-Za-z.+-]+)".*/\1 \2/p' refs.txt > parsed.txt
+          sort -u parsed.txt > packages.txt
+          if [ ! -s packages.txt ] || [ "$(grep -c . refs.txt)" -ne "$(grep -c . parsed.txt)" ]; then
+            echo "**Known vulnerabilities:** ❌ could not read every package and version; see this step's log." >> "$GITHUB_STEP_SUMMARY"
+            cat refs.txt
+            exit 1
+          fi
+
+          # One batch query to OSV; any failure to get an answer blocks.
+          jq -Rn '{queries: [inputs | split(" ") | {package: {name: .[0], ecosystem: "NuGet"}, version: .[1]}]}' \
+            packages.txt > query.json
+          if ! curl -fsS --retry 3 -o osv.json -H 'Content-Type: application/json' \
+              --data @query.json https://api.osv.dev/v1/querybatch \
+             || [ "$(jq '.results | length' osv.json)" -ne "$(grep -c . packages.txt)" ] \
+             || jq -e 'any(.results[]; .next_page_token)' osv.json > /dev/null; then
+            echo "**Known vulnerabilities:** ❌ could not get a full answer from OSV; run the job again later." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          # Accepted IDs, one per line, "#" for comments.
+          ACCEPTED=$(sed 's/#.*//' tap/.github/osv-accepted.txt | tr -d ' \t' | grep . || true)
+          BLOCK=false
+          LINES=""
+          # "package version id" for each vulnerability found.
+          jq -r --rawfile pk packages.txt '
+            ($pk | split("\n") | map(select(length > 0) | split(" "))) as $p
+            | .results | to_entries[] | .key as $i
+            | (.value.vulns // [])[] | "\($p[$i][0]) \($p[$i][1]) \(.id)"' osv.json > vulns.txt
+          while read -r NAME VERSION ID; do
+            SEVERITY="UNKNOWN"
+            if [[ "$ID" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+              SEVERITY=$(curl -fsS --retry 3 "https://api.osv.dev/v1/vulns/${ID}" \
+                | jq -r '.database_specific.severity // "UNKNOWN"') || SEVERITY="UNKNOWN"
+            fi
+            if grep -qxF "$ID" <<< "$ACCEPTED"; then
+              NOTE="accepted"
+            elif [[ "$SEVERITY" =~ ^(LOW|MODERATE|MEDIUM)$ ]]; then
+              NOTE="warning"
+            else
+              NOTE="blocks"; BLOCK=true
+            fi
+            LINES+="- ${NAME} ${VERSION}: ${ID}, ${SEVERITY}, ${NOTE}"$'\n'
+          done < vulns.txt
+
+          if [ -z "$LINES" ]; then
+            echo "**Known vulnerabilities:** ✅ none listed for the $(grep -c . packages.txt) direct packages." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$BLOCK" = true ]; then
+            printf '**Known vulnerabilities:** ❌ at least one is not rated low or moderate. To accept one, add its ID to `.github/osv-accepted.txt` on main, then start a new run (by hand or the next scheduled one); re-running this run reads the old list.\n\n%s' "$LINES" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          else
+            printf '**Known vulnerabilities:** ⚠️ only low, moderate or accepted ones.\n\n%s' "$LINES" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # ============================================
   # SIGN: only job with Apple secrets; waits for your approval
   # ============================================
   sign:
-    needs: [detect, download]
+    needs: [detect, download, scan]
     if: needs.detect.outputs.should_sign == 'true'
     runs-on: macos-latest
     environment: apple-signing
